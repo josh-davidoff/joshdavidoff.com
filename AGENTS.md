@@ -127,16 +127,23 @@ title. The numbers are not in git. `scripts/media/build.py` fills every
 `<!-- media:NAME -->...<!-- /media:NAME -->` region in `index.html` at deploy
 time, on the staged `_site` copy, and writes `data/this-year.json` beside it.
 The Pages workflow runs it on every push and once a day on a schedule (10:23
-UTC), so the daily run is itself a deploy. Cover images load from last.fm's
-image CDN.
+UTC), so the daily run is itself a deploy. A record keeps the cover and link the
+live site already shows (the 2026 ones came from last.fm before 2026-12-12). A new
+record takes an exact artist-and-title match from the iTunes Search API (Apple
+Music link, mzstatic cover), else the release ListenBrainz matched most of its
+listens to (Cover Art Archive cover); ListenBrainz goes last because it matches
+single tracks and sometimes picks a compilation. A record with no cover shows in
+the list but not the mosaic.
 
 - Books come from Hardcover. A book counts when it is marked read and a read
   of it finished this year.
-- Records come from last.fm scrobbles. An album counts once three or more
-  different songs from it were played this year. Plays reach last.fm a few
+- Records come from ListenBrainz listens (user `joshd19`, public API, no token).
+  An album counts once three or more different songs from it were played this
+  year. last.fm put API reads behind Pro on 2026-12-01; its full history was
+  imported into ListenBrainz on 2026-12-04. New plays reach ListenBrainz a few
   weeks late through the Apple Music export import in the private
   `media tracking` project, so the count trails real listening.
-- The workflow reads two repo secrets, `LASTFM_API_KEY` and `HARDCOVER_TOKEN`.
+- The workflow reads one repo secret, `HARDCOVER_TOKEN`.
   The Hardcover token needs the `read:library` scope. The script names Josh's
   public user id, since that scope reads every public library. Hardcover can
   reset tokens without notice, and they expire. A dead token shows up as a
@@ -149,7 +156,7 @@ image CDN.
 - `tests/test_smoke.py` fails if a hand edit drops one of the regions.
 
 To preview locally, copy the site to a scratch directory, run
-`python3 scripts/media/build.py <copy>` with both variables set, and serve the
+`python3 scripts/media/build.py <copy>` with `HARDCOVER_TOKEN` set, and serve the
 copy.
 
 ## Project tiles

@@ -2,8 +2,10 @@
 """Fill the homepage's Reading and Listening cards with this year's books and records.
 
 Books come from Hardcover (books marked read, with a read finished this year). Records come
-from last.fm: an album counts once three or more different songs from it have been played
-this year.
+from ListenBrainz (user joshd19): an album counts once three or more different songs from it
+have been played this year. last.fm put API reads behind Pro on 2026-12-01; the full last.fm
+history was imported into ListenBrainz on 2026-12-04, and new plays reach it from the Apple
+Music export import in the private media tracking project.
 
 Books show as a gauge toward BOOK_GOAL with a pace marker, records as a mosaic of covers, and
 each has a dropdown list of titles.
@@ -12,7 +14,8 @@ Usage: build.py SITE_DIR. Rewrites every <!-- media:NAME -->...<!-- /media:NAME 
 SITE_DIR/index.html and writes SITE_DIR/data/this-year.json.
 The Pages workflow runs it on the staged copy of the site, so the repo itself is untouched.
 
-Environment: LASTFM_API_KEY, HARDCOVER_TOKEN (required); LASTFM_USER (default joshd19).
+Environment: HARDCOVER_TOKEN (required); LISTENBRAINZ_USER (default joshd19). Reading
+ListenBrainz listens needs no token.
 A source that fails keeps the numbers from the live site's data/this-year.json, so an API
 outage leaves yesterday's figures up instead of blanking the card. When there is no live copy
 either, that source's regions keep their committed text; the other source is still filled
@@ -37,7 +40,9 @@ from collections import Counter
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-LASTFM = "https://ws.audioscrobbler.com/2.0/"
+LISTENBRAINZ = "https://api.listenbrainz.org/1/user/{user}/listens"
+ITUNES_SEARCH = "https://itunes.apple.com/search"
+ITUNES_PER_RUN = 25  # searches per build, 3 s apart; a cold start fills in over a few days
 HARDCOVER = "https://api.hardcover.app/v1/graphql"
 LIVE_DATA = "https://joshdavidoff.com/data/this-year.json"
 USER_AGENT = "joshdavidoff.com this-year build"
@@ -46,7 +51,6 @@ MIN_SONGS = 3  # different songs played before an album counts as a record
 PAGES = ("index.html",)
 BOOK_GOAL = 50
 MOSAIC_TILES = 21  # three rows of seven covers, most played first
-LASTFM_NO_ART = "2a96cbd8b46e442fc41c2b86b821562f"  # last.fm's grey star placeholder
 
 
 def _request(url: str, data: bytes | None = None, headers: dict | None = None, retries: int = 4) -> dict:
@@ -59,7 +63,7 @@ def _request(url: str, data: bytes | None = None, headers: dict | None = None, r
             if e.code in (429, 500, 502, 503, 504) and i < retries - 1:
                 time.sleep(5 * (i + 1))
                 continue
-            try:  # last.fm and Hardcover explain a 4xx in a JSON body; hand it back to the caller
+            try:  # Hardcover explains a 4xx in a JSON body; hand it back to the caller
                 body = json.loads(e.read())
             except ValueError:
                 body = None
@@ -72,14 +76,6 @@ def _request(url: str, data: bytes | None = None, headers: dict | None = None, r
                 continue
             raise
     raise RuntimeError("unreachable")
-
-
-def _lastfm(params: dict) -> dict:
-    data = _request(LASTFM + "?" + urllib.parse.urlencode({**params, "format": "json"}))
-    if "error" in data:
-        raise RuntimeError(f"last.fm {params['method']}: {data.get('message', data['error'])}")
-    time.sleep(0.22)  # stay under last.fm's 5 requests a second
-    return data
 
 
 # Whole words only: 'Mixtape', 'Demonic' and 'Liverpool' are titles, not tags.
@@ -123,33 +119,36 @@ def track_key(name: str) -> str:
     return _fold(name) or name.casefold()
 
 
-def scrobbles(user: str, key: str, since: dt.datetime, until: dt.datetime) -> list[dict]:
-    out, page = [], 1
+def listens(user: str, since: dt.datetime) -> list[dict]:
+    """This year's listens with an album name, newest first. Walks back 1,000 at a time; the
+    docs ask clients not to page through a whole history, and one year is a few calls."""
+    out, seen, max_ts, floor = [], set(), None, int(since.timestamp())
     while True:
-        d = _lastfm({"method": "user.getrecenttracks", "user": user, "api_key": key, "limit": 200, "page": page,
-                     "from": int(since.timestamp()), "to": int(until.timestamp())})["recenttracks"]
-        tracks = d["track"] if isinstance(d["track"], list) else [d["track"]]
-        for t in tracks:
-            if t.get("@attr", {}).get("nowplaying") or not t.get("album", {}).get("#text"):
-                continue
-            out.append({"artist": t["artist"]["#text"], "album": t["album"]["#text"], "track": t["name"]})
-        if page >= int(d["@attr"]["totalPages"]):
+        q = {"count": 1000, **({"max_ts": max_ts} if max_ts else {})}
+        page = _request(LISTENBRAINZ.format(user=urllib.parse.quote(user)) + "?" + urllib.parse.urlencode(q))
+        if "payload" not in page:
+            raise RuntimeError(f"ListenBrainz: {str(page)[:200]}")
+        batch = page["payload"]["listens"]
+        fresh = [ls for ls in batch if (ls["listened_at"], ls.get("recording_msid")) not in seen]
+        for ls in fresh:
+            if ls["listened_at"] < floor:
+                return out
+            seen.add((ls["listened_at"], ls.get("recording_msid")))
+            t = ls["track_metadata"]
+            if t.get("release_name"):
+                m = t.get("mbid_mapping") or {}
+                out.append({"artist": t["artist_name"], "album": t["release_name"], "track": t["track_name"],
+                            "group": m.get("release_group_mbid") or "",
+                            "cover": (f"https://coverartarchive.org/release/{m['caa_release_mbid']}/{m['caa_id']}-250.jpg"
+                                      if m.get("caa_release_mbid") and m.get("caa_id") else "")})
+        if not fresh:
+            if len(batch) >= 1000:  # a full page all seen: over 1,000 listens share one second
+                raise RuntimeError("ListenBrainz: could not page past a crowded second")
             return out
-        page += 1
-
-
-def album_info(artist: str, album: str, key: str) -> tuple[str, str]:
-    """(album page url, cover url) from last.fm; empty when it has no record of the album."""
-    try:
-        d = _lastfm({"method": "album.getinfo", "artist": artist, "album": album, "api_key": key})["album"]
-    except RuntimeError as e:
-        if "not found" in str(e).lower():
-            return "", ""
-        raise
-    art = next((i["#text"] for i in d.get("image") or [] if i.get("size") == "medium"), "")
-    if LASTFM_NO_ART in art:
-        art = ""
-    return d.get("url", ""), art
+        # max_ts is exclusive, so step one second past the last listen to catch others sharing
+        # its timestamp (the 2026-10-14 backfill put hundreds within a few seconds); seen drops repeats.
+        max_ts = batch[-1]["listened_at"] + 1
+        time.sleep(1)
 
 
 def album_title(name: str) -> str:
@@ -157,23 +156,80 @@ def album_title(name: str) -> str:
     return strip_tags(name)
 
 
-def records(user: str, key: str, year: int) -> list[dict]:
+def itunes_album(artist: str, album: str) -> tuple[str, str]:
+    """(Apple Music album url, 250px cover) for an exact artist and title match, else empty."""
+    term = "".join(c for c in unicodedata.normalize("NFKD", f"{artist} {album_title(album)}") if not unicodedata.combining(c))
+    q = urllib.parse.urlencode({"term": term, "entity": "album", "limit": 10})  # iTunes misses 'Zürich', finds 'Zurich'
+    try:
+        d = _request(ITUNES_SEARCH + "?" + q, retries=1)
+    finally:
+        time.sleep(3)  # iTunes allows about 20 searches a minute
+    want, title = _fold(artist), _fold(album_title(album))
+    if not (want and title):  # a title of only symbols ('+', '÷') folds to nothing and would match any
+        return "", ""
+    hits = [r for r in d.get("results", []) if _fold(album_title(r.get("collectionName", ""))) == title]
+    # an exact artist first; then containment, so 'Chick Corea' finds 'Chick Corea & Gary Burton'
+    for exact in (True, False):
+        for r in hits:
+            got = _fold(r.get("artistName", ""))
+            if got == want if exact else (got and (want in got or got in want)):
+                return (r.get("collectionViewUrl", "").split("?")[0],
+                        r.get("artworkUrl100", "").replace("100x100bb", "250x250bb"))
+    return "", ""
+
+
+def known_art(live: dict) -> dict[tuple[str, str], tuple[str, str]]:
+    """Links and covers the live site already shows, by (artist, album) folded. Reused so a record
+    keeps its picture and only new records are looked up."""
+    return {(_fold(r["artist"]), _fold(r["album"])): (r.get("url", ""), r.get("image", ""))
+            for r in live.get("records", [])
+            if r.get("image") and r.get("art_from") != "listenbrainz"}  # a fallback pick is retried
+
+
+def records(user: str, year: int, known: dict | None = None, lookup=None) -> list[dict]:
     """Albums by (artist, title) ignoring case and edition tags, so a remaster and the
-    original, or two capitalizations of one name, count as one record."""
+    original, or two capitalizations of one name, count as one record.
+
+    Link and cover, first found wins: what the live site already shows for the record; an exact
+    artist-and-title match on iTunes; then the release group most of its listens were matched to
+    by ListenBrainz. The last comes after iTunes because ListenBrainz matches single tracks and
+    sometimes picks a compilation ('Goodbye Yellow Brick Road' plays matched to 'Diamonds')."""
+    known = known or {}
+    lookup = lookup or itunes_album
+    budget = {"calls": ITUNES_PER_RUN, "errors": 0}
     since = dt.datetime(year, 1, 1, tzinfo=TZ)
     groups: dict[tuple[str, str], dict] = {}
-    for s in scrobbles(user, key, since, dt.datetime.now(TZ)):
+    for s in listens(user, since):
         g = groups.setdefault((s["artist"].casefold(), album_title(s["album"]).casefold()),
-                              {"keys": [], "names": Counter()})
+                              {"keys": [], "names": Counter(), "groups": Counter(), "covers": Counter()})
         g["keys"].append(track_key(s["track"]))
         g["names"][(s["artist"], s["album"])] += 1
+        if s["group"]:
+            g["groups"][s["group"]] += 1
+        if s["cover"]:
+            g["covers"][s["cover"]] += 1
     out = []
     for g in groups.values():
         if len(set(g["keys"])) < MIN_SONGS:
             continue
         artist, album = g["names"].most_common(1)[0][0]
-        url, art = album_info(artist, album, key)
-        out.append({"artist": artist, "album": album_title(album), "plays": len(g["keys"]), "url": url, "image": art})
+        url, art = known.get((_fold(artist), _fold(album_title(album))), ("", ""))
+        source = "live" if art else ""
+        if not art and budget["calls"] > 0 and budget["errors"] < 3:
+            budget["calls"] -= 1
+            try:
+                url, art = lookup(artist, album)
+                source = "itunes" if art else ""
+            except Exception as e:  # noqa: BLE001 - a cover is nice to have, never worth failing records
+                budget["errors"] += 1
+                print(f"records: iTunes lookup for {artist} - {album}: {type(e).__name__}: {e}", file=sys.stderr)
+        if not art:
+            source = "listenbrainz"
+            group = g["groups"].most_common(1)[0][0] if g["groups"] else ""
+            url = url or (f"https://listenbrainz.org/album/{group}/" if group else "")
+            art = g["covers"].most_common(1)[0][0] if g["covers"] else ""
+        out.append({"artist": artist, "album": album_title(album), "plays": len(g["keys"]), "url": url, "image": art,
+                    "art_from": source})
     out.sort(key=lambda r: (-r["plays"], r["artist"].lower(), r["album"].lower()))
     return out
 
@@ -287,7 +343,7 @@ def main(site: Path) -> int:
     failed, stale = [], []
     sources = {
         "books": lambda: books(os.environ["HARDCOVER_TOKEN"], year),
-        "records": lambda: records(os.environ.get("LASTFM_USER", "joshd19"), os.environ["LASTFM_API_KEY"], year),
+        "records": lambda: records(os.environ.get("LISTENBRAINZ_USER", "joshd19"), year, known_art(live_copy())),
     }
     live = None
     for name, fetch in sources.items():

@@ -64,12 +64,11 @@ jobs:
             ./ _site/
 
       # Fill the homepage's Reading and Listening rows (book goal gauge, record cover
-      # mosaic, title lists) from Hardcover and last.fm. A source that fails keeps the live site's numbers,
+      # mosaic, title lists) from Hardcover and ListenBrainz. A source that fails keeps the live site's numbers,
       # and an outage never blocks a deploy (the run shows a warning instead).
       - name: Fill this year's books and records
         continue-on-error: true
         env:
-          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
           HARDCOVER_TOKEN: ${{ secrets.HARDCOVER_TOKEN }}
         run: python3 scripts/media/build.py _site
 
