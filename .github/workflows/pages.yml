@@ -70,6 +70,7 @@ jobs:
         continue-on-error: true
         env:
           HARDCOVER_TOKEN: ${{ secrets.HARDCOVER_TOKEN }}
+          BOOK_FILTERS: ${{ secrets.BOOK_FILTERS }}
         run: python3 scripts/media/build.py _site
 
       # Fail loudly rather than publishing a site missing a load-bearing file.

@@ -143,7 +143,7 @@ the list but not the mosaic.
   imported into ListenBrainz on 2026-12-04. New plays reach ListenBrainz a few
   weeks late through the Apple Music export import in the private
   `media tracking` project, so the count trails real listening.
-- The workflow reads one repo secret, `HARDCOVER_TOKEN`.
+- The workflow reads the repo secret `HARDCOVER_TOKEN`.
   The Hardcover token needs the `read:library` scope. The script names Josh's
   public user id, since that scope reads every public library. Hardcover can
   reset tokens without notice, and they expire. A dead token shows up as a
@@ -154,6 +154,15 @@ the list but not the mosaic.
 - GitHub pauses scheduled workflows after 60 days with no repository activity.
   If the counts stop moving, re-enable the workflow on the Actions tab.
 - `tests/test_smoke.py` fails if a hand edit drops one of the regions.
+- A second secret, `BOOK_FILTERS`, holds JSON with `bury_authors` and
+  `hide_titles`. Buried authors' books still count and are listed, but after
+  every other book. Hidden titles count toward the gauge but are left out of
+  the list and the published JSON. The names live only in the secret because
+  this repository is public; never write them into code, commits or PRs. A
+  malformed value makes the books source fall back to the live list.
+- Early in a year both cards keep showing last year until this year has
+  `CARRY_OVER_BOOKS` (6) listed, unburied books, or until `CARRY_OVER_END`
+  (July 1), whichever comes first. Both are constants in the script.
 
 To preview locally, copy the site to a scratch directory, run
 `python3 scripts/media/build.py <copy>` with `HARDCOVER_TOKEN` set, and serve the
