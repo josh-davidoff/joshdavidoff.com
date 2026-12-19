@@ -14,8 +14,17 @@ Usage: build.py SITE_DIR. Rewrites every <!-- media:NAME -->...<!-- /media:NAME 
 SITE_DIR/index.html and writes SITE_DIR/data/this-year.json.
 The Pages workflow runs it on the staged copy of the site, so the repo itself is untouched.
 
-Environment: HARDCOVER_TOKEN (required); LISTENBRAINZ_USER (default joshd19). Reading
-ListenBrainz listens needs no token.
+Environment: HARDCOVER_TOKEN (required); LISTENBRAINZ_USER (default joshd19); BOOK_FILTERS
+(optional, a repo secret so the names stay out of this public repo). Reading ListenBrainz
+listens needs no token.
+
+BOOK_FILTERS is JSON: {"bury_authors": [...], "hide_titles": [...]}. A book whose author
+contains a bury_authors entry still counts and is listed, but after every other book. A book
+whose title contains a hide_titles entry counts toward the gauge but is left out of the list
+and the published JSON. Both match ignoring case, accents and punctuation.
+
+Early in a year the cards keep showing last year until this year has CARRY_OVER_BOOKS listed,
+unburied books, or until CARRY_OVER_END, whichever comes first.
 A source that fails keeps the numbers from the live site's data/this-year.json, so an API
 outage leaves yesterday's figures up instead of blanking the card. When there is no live copy
 either, that source's regions keep their committed text; the other source is still filled
@@ -51,6 +60,8 @@ MIN_SONGS = 3  # different songs played before an album counts as a record
 PAGES = ("index.html",)
 BOOK_GOAL = 50
 MOSAIC_TILES = 21  # three rows of seven covers, most played first
+CARRY_OVER_BOOKS = 6  # this year's listed, unburied books needed before the cards switch years
+CARRY_OVER_END = (7, 1)  # (month, day): show this year from then on regardless
 
 
 def _request(url: str, data: bytes | None = None, headers: dict | None = None, retries: int = 4) -> dict:
@@ -119,10 +130,11 @@ def track_key(name: str) -> str:
     return _fold(name) or name.casefold()
 
 
-def listens(user: str, since: dt.datetime) -> list[dict]:
+def listens(user: str, since: dt.datetime, until: dt.datetime | None = None) -> list[dict]:
     """This year's listens with an album name, newest first. Walks back 1,000 at a time; the
     docs ask clients not to page through a whole history, and one year is a few calls."""
-    out, seen, max_ts, floor = [], set(), None, int(since.timestamp())
+    out, seen, floor = [], set(), int(since.timestamp())
+    max_ts = int(until.timestamp()) if until else None  # exclusive, so a later year's listens are skipped
     while True:
         q = {"count": 1000, **({"max_ts": max_ts} if max_ts else {})}
         page = _request(LISTENBRAINZ.format(user=urllib.parse.quote(user)) + "?" + urllib.parse.urlencode(q))
@@ -197,9 +209,9 @@ def records(user: str, year: int, known: dict | None = None, lookup=None) -> lis
     known = known or {}
     lookup = lookup or itunes_album
     budget = {"calls": ITUNES_PER_RUN, "errors": 0}
-    since = dt.datetime(year, 1, 1, tzinfo=TZ)
+    since, until = dt.datetime(year, 1, 1, tzinfo=TZ), dt.datetime(year + 1, 1, 1, tzinfo=TZ)
     groups: dict[tuple[str, str], dict] = {}
-    for s in listens(user, since):
+    for s in listens(user, since, until):
         g = groups.setdefault((s["artist"].casefold(), album_title(s["album"]).casefold()),
                               {"keys": [], "names": Counter(), "groups": Counter(), "covers": Counter()})
         g["keys"].append(track_key(s["track"]))
@@ -238,10 +250,10 @@ def records(user: str, year: int, known: dict | None = None, lookup=None) -> lis
 # public library, so the query has to name whose; a token with read:me is not needed.
 HARDCOVER_USER_ID = 183109
 
-BOOKS_QUERY = """query($uid: Int!, $since: date!) {
-  user_books(where: {user_id: {_eq: $uid}, status_id: {_eq: 3}, user_book_reads: {finished_at: {_gte: $since}}}) {
+BOOKS_QUERY = """query($uid: Int!, $since: date!, $until: date!) {
+  user_books(where: {user_id: {_eq: $uid}, status_id: {_eq: 3}, user_book_reads: {finished_at: {_gte: $since, _lt: $until}}}) {
     book { title subtitle slug contributions { contribution author { name } } }
-    user_book_reads(where: {finished_at: {_gte: $since}}, order_by: {finished_at: desc}, limit: 1) { finished_at }
+    user_book_reads(where: {finished_at: {_gte: $since, _lt: $until}}, order_by: {finished_at: desc}, limit: 1) { finished_at }
   }
 }"""
 
@@ -257,7 +269,7 @@ def book_title(title: str, subtitle: str | None) -> str:
 
 def books(token: str, year: int) -> list[dict]:
     token = token.removeprefix("Bearer ").strip()
-    body = {"query": BOOKS_QUERY, "variables": {"uid": HARDCOVER_USER_ID, "since": f"{year}-01-01"}}
+    body = {"query": BOOKS_QUERY, "variables": {"uid": HARDCOVER_USER_ID, "since": f"{year}-01-01", "until": f"{year + 1}-01-01"}}
     d = _request(HARDCOVER, data=json.dumps(body).encode(),
                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     if d.get("errors") or "error" in d or not d.get("data"):
@@ -274,6 +286,38 @@ def books(token: str, year: int) -> list[dict]:
                     "url": f"https://hardcover.app/books/{b['slug']}" if b.get("slug") else ""})
     out.sort(key=lambda b: (b["finished"], b["title"].lower()), reverse=True)
     return out
+
+
+def book_filters(raw: str) -> tuple[list[str], list[str]]:
+    """(bury_authors, hide_titles), folded, from the BOOK_FILTERS JSON. Raises on bad JSON so
+    the books source falls back to the live list, which was already filtered."""
+    if not raw.strip():
+        return [], []
+    d = json.loads(raw)
+    fold = lambda xs: [f for f in (_fold(x) for x in xs) if f]  # noqa: E731
+    return fold(d.get("bury_authors", [])), fold(d.get("hide_titles", []))
+
+
+def is_buried(b: dict, bury: list[str]) -> bool:
+    return any(r in _fold(a) for a in b["authors"] for r in bury)
+
+
+def arrange(bk: list[dict], bury: list[str], hide: list[str]) -> list[dict]:
+    """Drop hidden titles, then move buried authors' books below the rest, each part newest first."""
+    keep = [b for b in bk if not any(r in _fold(b["title"]) for r in hide)]
+    return [b for b in keep if not is_buried(b, bury)] + [b for b in keep if is_buried(b, bury)]
+
+
+def shown_year(today: dt.date, current_books: list[dict] | None, bury: list[str], hide: list[str], live: dict) -> int:
+    """Last year until this year has CARRY_OVER_BOOKS listed, unburied books or CARRY_OVER_END
+    passes. With no current list (Hardcover down), keep whatever year the live site shows."""
+    year = today.year
+    if today >= dt.date(year, *CARRY_OVER_END):
+        return year
+    if current_books is None:
+        return year - 1 if live.get("year") == year - 1 else year
+    unburied = [b for b in arrange(current_books, bury, hide) if not is_buried(b, bury)]
+    return year if len(unburied) >= CARRY_OVER_BOOKS else year - 1
 
 
 def live_copy() -> dict:
@@ -304,12 +348,13 @@ def gauge(count: int, goal: int, today: dt.date) -> str:
 
 def render(data: dict) -> dict[str, str]:
     """Regions for whichever sources are present in data."""
-    built = dt.date.fromisoformat(data.get("books_built") or data["built"])
+    # a past year's pace marker sits at the year's end
+    built = min(dt.date.fromisoformat(data.get("books_built") or data["built"]), dt.date(data["year"], 12, 31))
     empty = '<li class="empty">None yet this year.</li>'
     out = {"year": str(data["year"])}
     if "books" in data:
         bk = data["books"]
-        out["books-viz"] = gauge(len(bk), BOOK_GOAL, built)
+        out["books-viz"] = gauge(data.get("book_count", len(bk)), BOOK_GOAL, built)
         out["books-count"] = "See the list"
         out["books-list"] = "".join(
             f'<li><span class="t">{_a(b["url"], html.escape(b["title"]))}</span>'
@@ -338,14 +383,35 @@ def fill(text: str, regions: dict[str, str]) -> str:
 
 def main(site: Path) -> int:
     today = dt.datetime.now(TZ).date()
-    year = today.year
-    data = {"year": year, "built": today.isoformat()}
     failed, stale = [], []
+    live = None
+    try:
+        bury, hide = book_filters(os.environ.get("BOOK_FILTERS", ""))
+        filters_ok = True
+    except (ValueError, AttributeError, TypeError) as e:
+        print(f"BOOK_FILTERS: {type(e).__name__}: {e}", file=sys.stderr)
+        bury, hide, filters_ok = [], [], False
+    current = None
+    if filters_ok and today < dt.date(today.year, *CARRY_OVER_END):
+        try:
+            current = books(os.environ["HARDCOVER_TOKEN"], today.year)
+        except Exception as e:  # noqa: BLE001 - shown_year falls back to the live site's year
+            print(f"books ({today.year}): {type(e).__name__}: {e}", file=sys.stderr)
+            live = live_copy()
+    year = shown_year(today, current, bury, hide, live or {})
+    data = {"year": year, "built": today.isoformat()}
+
+    def fetch_books() -> list[dict]:
+        if not filters_ok:  # never publish a list the filters were meant to trim
+            raise RuntimeError("BOOK_FILTERS is not valid JSON")
+        bk = current if current is not None and year == today.year else books(os.environ["HARDCOVER_TOKEN"], year)
+        data["book_count"] = len(bk)
+        return arrange(bk, bury, hide)
+
     sources = {
-        "books": lambda: books(os.environ["HARDCOVER_TOKEN"], year),
+        "books": fetch_books,
         "records": lambda: records(os.environ.get("LISTENBRAINZ_USER", "joshd19"), year, known_art(live_copy())),
     }
-    live = None
     for name, fetch in sources.items():
         try:
             data[name] = fetch()
@@ -354,6 +420,10 @@ def main(site: Path) -> int:
             live = live_copy() if live is None else live
             if live.get("year") == year and name in live:
                 data[name] = live[name]
+                if name == "books":
+                    data["book_count"] = live.get("book_count", len(live[name]))
+                    if filters_ok:  # the live list may predate a rule
+                        data[name] = arrange(live[name], bury, hide)
                 stale.append(name)
                 print(f"{name}: kept {len(live[name])} from the live site", file=sys.stderr)
             else:
