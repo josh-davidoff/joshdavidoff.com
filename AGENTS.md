@@ -77,8 +77,10 @@ curl -s -o /dev/null -w "%{http_code}" https://joshdavidoff.com/
 `.venv`; from a worktree under `.claude/worktrees/<name>/` use
 `../../../../.venv/bin/python`) — Tier 2 smoke test
 (boots/serves plus security regressions per the workspace `AGENTS.md`
-"Testing" section). Current result: all pass (26 on 2026-10-17; the
+"Testing" section). Current result: all pass (39 on 2026-12-22; the
 `<title>` check is parametrized per page, so the count grows with the site).
+`tests/test_media_build.py` covers which year the reading and listening cards
+show.
 That check skips `google*.html`, the Search Console verification token (plain
 text, no markup), which is not a page but must stay tracked.
 
@@ -161,8 +163,11 @@ the list but not the mosaic.
   this repository is public; never write them into code, commits or PRs. A
   malformed value makes the books source fall back to the live list.
 - Early in a year both cards keep showing last year until this year has
-  `CARRY_OVER_BOOKS` (6) listed, unburied books, or until `CARRY_OVER_END`
-  (July 1), whichever comes first. Both are constants in the script.
+  `CARRY_OVER_BOOKS` (15) listed, unburied books, or until `CARRY_OVER_END`
+  (July 1), whichever comes first. Both are constants in the script. The cards
+  switch together, every January. Once the live site shows the new year they
+  stay on it, even if a book is later unmarked. If Hardcover fails during the
+  count, they stay on last year.
 
 To preview locally, copy the site to a scratch directory, run
 `python3 scripts/media/build.py <copy>` with `HARDCOVER_TOKEN` set, and serve the

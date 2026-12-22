@@ -23,8 +23,9 @@ contains a bury_authors entry still counts and is listed, but after every other 
 whose title contains a hide_titles entry counts toward the gauge but is left out of the list
 and the published JSON. Both match ignoring case, accents and punctuation.
 
-Early in a year the cards keep showing last year until this year has CARRY_OVER_BOOKS listed,
-unburied books, or until CARRY_OVER_END, whichever comes first.
+Early in a year both cards keep showing last year until this year has CARRY_OVER_BOOKS listed,
+unburied books, or until CARRY_OVER_END, whichever comes first. Once the live site shows the new
+year they stay on it.
 A source that fails keeps the numbers from the live site's data/this-year.json, so an API
 outage leaves yesterday's figures up instead of blanking the card. When there is no live copy
 either, that source's regions keep their committed text; the other source is still filled
@@ -60,7 +61,7 @@ MIN_SONGS = 3  # different songs played before an album counts as a record
 PAGES = ("index.html",)
 BOOK_GOAL = 50
 MOSAIC_TILES = 21  # three rows of seven covers, most played first
-CARRY_OVER_BOOKS = 6  # this year's listed, unburied books needed before the cards switch years
+CARRY_OVER_BOOKS = 15  # this year's listed, unburied books needed before the cards switch years
 CARRY_OVER_END = (7, 1)  # (month, day): show this year from then on regardless
 
 
@@ -310,12 +311,13 @@ def arrange(bk: list[dict], bury: list[str], hide: list[str]) -> list[dict]:
 
 def shown_year(today: dt.date, current_books: list[dict] | None, bury: list[str], hide: list[str], live: dict) -> int:
     """Last year until this year has CARRY_OVER_BOOKS listed, unburied books or CARRY_OVER_END
-    passes. With no current list (Hardcover down), keep whatever year the live site shows."""
+    passes. A live site already on this year stays there, so an unmarked book cannot flip the
+    cards back. With no current list (Hardcover down), show last year."""
     year = today.year
-    if today >= dt.date(year, *CARRY_OVER_END):
+    if today >= dt.date(year, *CARRY_OVER_END) or live.get("year") == year:
         return year
     if current_books is None:
-        return year - 1 if live.get("year") == year - 1 else year
+        return year - 1
     unburied = [b for b in arrange(current_books, bury, hide) if not is_buried(b, bury)]
     return year if len(unburied) >= CARRY_OVER_BOOKS else year - 1
 
@@ -392,14 +394,18 @@ def main(site: Path) -> int:
         print(f"BOOK_FILTERS: {type(e).__name__}: {e}", file=sys.stderr)
         bury, hide, filters_ok = [], [], False
     current = None
-    if filters_ok and today < dt.date(today.year, *CARRY_OVER_END):
-        try:
-            current = books(os.environ["HARDCOVER_TOKEN"], today.year)
-        except Exception as e:  # noqa: BLE001 - shown_year falls back to the live site's year
-            print(f"books ({today.year}): {type(e).__name__}: {e}", file=sys.stderr)
-            live = live_copy()
+    if today < dt.date(today.year, *CARRY_OVER_END):
+        live = live_copy()
+        if filters_ok and live.get("year") != today.year:
+            try:
+                current = books(os.environ["HARDCOVER_TOKEN"], today.year)
+            except Exception as e:  # noqa: BLE001 - shown_year falls back to last year
+                print(f"books ({today.year}): {type(e).__name__}: {e}", file=sys.stderr)
     year = shown_year(today, current, bury, hide, live or {})
     data = {"year": year, "built": today.isoformat()}
+    unsure = year != today.year and today < dt.date(today.year, *CARRY_OVER_END) and not live
+    if unsure:
+        print(f"live site unreadable; showing {year} though it may already show {today.year}", file=sys.stderr)
 
     def fetch_books() -> list[dict]:
         if not filters_ok:  # never publish a list the filters were meant to trim
@@ -417,7 +423,7 @@ def main(site: Path) -> int:
             data[name] = fetch()
         except Exception as e:  # noqa: BLE001 - any failure falls back to the live copy
             print(f"{name}: {type(e).__name__}: {e}", file=sys.stderr)
-            live = live_copy() if live is None else live
+            live = live or live_copy()  # retried if the first read failed
             if live.get("year") == year and name in live:
                 data[name] = live[name]
                 if name == "books":
@@ -439,7 +445,7 @@ def main(site: Path) -> int:
     (site / "data").mkdir(exist_ok=True)
     (site / "data" / "this-year.json").write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     print(f"{year}: " + ", ".join(f"{len(data[k])} {k}" for k in sources if k in data))
-    return 1 if failed or stale else 0  # a non-zero exit is the workflow's warning
+    return 1 if failed or stale or unsure else 0  # a non-zero exit is the workflow's warning
 
 
 if __name__ == "__main__":
